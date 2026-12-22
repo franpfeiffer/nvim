@@ -29,7 +29,14 @@ return {
         ft = "markdown",
         dependencies = { "nvim-treesitter/nvim-treesitter" },
         -- only render the <leader>mf preview float, normal buffers stay raw
-        opts = { ignore = function(buf) return not vim.b[buf].md_preview end },
+        opts = {
+            ignore = function(buf) return not vim.b[buf].md_preview end,
+            -- keep the cursor line rendered too; insert mode still shows raw text
+            anti_conceal = { enabled = false },
+            win_options = { concealcursor = { rendered = "nc" } },
+            -- no bar/icon: h1-h3 are drawn big in lua/fran/gui.lua
+            heading = { sign = false, icons = { '' }, position = 'inline', backgrounds = {} },
+        },
     },
 
     -- visual LSP references/definitions peek

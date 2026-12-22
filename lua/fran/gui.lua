@@ -9,9 +9,115 @@ vim.uv.new_timer():start(1000, 1000, vim.schedule_wrap(function()
     end
 end))
 
--- floating markdown preview: separate buffer mirrored both ways with the real file,
+local function tty(seq)
+    if vim.env.TMUX then seq = "\027Ptmux;" .. seq:gsub("\027", "\027\027") .. "\027\\" end
+    api.nvim_ui_send(seq)
+end
+
+-- big markdown headings: a terminal has one font size, so h1-h3 are drawn as images
+-- (svg -> png -> kitty graphics) and anchored to the text with unicode placeholder cells.
+-- Other terminals, h4-h6 and headings too long to enlarge keep render-markdown's plain style.
+local HEAD_SCALE = { 2.6, 1.9, 1.5 } -- font size per level, relative to normal text
+local HEAD_FONT = "JetBrainsMono Nerd Font"
+local ROW_MARK = { "\u{0305}", "\u{030D}", "\u{030E}", "\u{0310}" } -- kitty's row/column diacritics
+local head_ns = api.nvim_create_namespace("MdHeadings")
+local next_img = (vim.uv.os_getpid() % 0xFFFF) * 256 + 1 -- 24 bit: the id travels as the fg color
+
+local function big_headings(buf, win)
+    local term, cw, ch = vim.env.TERM or "", 17, 37
+    if vim.env.TMUX then
+        local out = vim.fn.system({ "tmux", "display", "-p", "-t", vim.env.TMUX_PANE or "",
+            "#{client_termname} #{client_cell_width} #{client_cell_height}" })
+        local t, w, h = out:match("(%S+) (%d+) (%d+)")
+        term, w, h = t or "", tonumber(w) or 0, tonumber(h) or 0
+        if w > 0 and h > 0 then cw, ch = w, h end
+    end
+    if not (term:find("ghostty") or term:find("kitty")) or vim.fn.executable("magick") == 0 then return end
+    if vim.env.TMUX then vim.fn.system({ "tmux", "set", "-p", "-t", vim.env.TMUX_PANE or "", "allow-passthrough", "on" }) end
+
+    local images, render = {}, nil -- images[key] = { id, ready }
+
+    local function make(key, text, color, scale, cols, rows)
+        local img = { id = next_img }
+        next_img = next_img + 1
+        images[key] = img
+        api.nvim_set_hl(0, "MdHead" .. img.id, { fg = img.id })
+        local w, h, size = cols * cw, rows * ch, cw / 0.6 * scale -- monospace advance = 0.6em
+        local svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d"><text x="0" y="%.1f" '
+            .. 'font-family="%s, monospace" font-weight="bold" font-size="%.1f" fill="%s" xml:space="preserve">%s</text></svg>')
+            :format(w, h, h / 2 + size * 0.36, HEAD_FONT, size, color,
+                (text:gsub("[&<>]", { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;" })))
+        vim.system({ "magick", "-background", "none", "svg:-", "png:-" }, { stdin = svg, text = false }, vim.schedule_wrap(function(res)
+            if images[key] ~= img or res.code ~= 0 or #res.stdout == 0 then return end
+            local data = vim.base64.encode(res.stdout)
+            for i = 1, #data, 4096 do
+                local more = i + 4096 <= #data and 1 or 0
+                local head = i == 1 and ("a=T,U=1,f=100,q=2,i=%d,c=%d,r=%d,m=%d"):format(img.id, cols, rows, more)
+                    or ("q=2,m=%d"):format(more)
+                tty("\027_G" .. head .. ";" .. data:sub(i, i + 4095) .. "\027\\")
+            end
+            img.ready = true
+            render()
+        end))
+        return img
+    end
+
+    function render()
+        if not (api.nvim_buf_is_valid(buf) and api.nvim_win_is_valid(win)) then return end
+        api.nvim_buf_clear_namespace(buf, head_ns, 0, -1)
+        if not vim.fn.mode():find("^[nct]") then return end -- raw text while editing, like render-markdown
+        local parser = vim.treesitter.get_parser(buf, "markdown")
+        local query = vim.treesitter.query.parse("markdown", "(atx_heading) @h")
+        for _, node in query:iter_captures(parser:parse()[1]:root(), buf) do
+            local row = node:start()
+            local line = api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+            local marks, text = line:match("^%s*(#+)%s+(.-)%s*$")
+            local scale = marks and HEAD_SCALE[#marks]
+            if scale then
+                text = text:gsub("%s+#+$", ""):gsub("!?%[(.-)%]%(.-%)", "%1"):gsub("%*%*", ""):gsub("`", "")
+                local cells = vim.fn.strdisplaywidth(text)
+                scale = math.min(scale, api.nvim_win_get_width(win) / math.max(cells, 1))
+                if cells > 0 and scale >= 1.2 then
+                    local cols, rows = math.floor(cells * scale + 0.999), math.ceil(scale)
+                    local fg = api.nvim_get_hl(0, { name = "RenderMarkdownH" .. #marks, link = false }).fg
+                    local color = ("#%06x"):format(fg or 0x7aa2f7)
+                    local key = table.concat({ text, color, cols, rows }, "\0")
+                    local img = images[key] or make(key, text, color, scale, cols, rows)
+                    if img.ready then
+                        local rows_vt = {}
+                        for r = 1, rows do
+                            local cell = "\u{10EEEE}" .. ROW_MARK[r]
+                            rows_vt[r] = { { cell .. ROW_MARK[1] .. cell:rep(cols - 1), "MdHead" .. img.id } }
+                        end
+                        api.nvim_buf_set_extmark(buf, head_ns, row, 0, {
+                            end_col = #line, conceal = "", priority = 5000,
+                            virt_text = table.remove(rows_vt, 1), virt_text_win_col = 0, virt_lines = rows_vt,
+                        })
+                    end
+                end
+            end
+        end
+    end
+
+    local aus = {
+        api.nvim_create_autocmd({ "TextChanged", "ModeChanged" }, { buffer = buf, callback = render }),
+        api.nvim_create_autocmd({ "VimResized", "ColorScheme" }, { callback = vim.schedule_wrap(render) }),
+    }
+    api.nvim_create_autocmd("BufWipeout", {
+        buffer = buf,
+        callback = function()
+            pcall(api.nvim_del_autocmd, aus[2])
+            for _, img in pairs(images) do tty("\027_Ga=d,d=I,q=2,i=" .. img.id .. "\027\\") end
+            images = {}
+        end,
+    })
+    render()
+end
+
+-- fullscreen markdown preview: separate buffer mirrored both ways with the real file,
 -- only this buffer gets rendered (see render-markdown `ignore` in lazy/gui.lua)
--- <leader>mf opens, then jumps in/out; :w saves the real file; :q closes
+-- <leader>mf toggles; :w saves the real file
+local MD_PAD_X, MD_PAD_Y = 6, 2 -- preview padding, in cells
 local md = {}
 local applying = false
 local function mirror(from, to)
@@ -29,12 +135,37 @@ local function mirror(from, to)
         end,
     })
 end
+-- checkboxes: "[ ]" / "[]" <-> "[x]", by click on the box or <CR> anywhere on the line
+local function checkbox_at(lnum)
+    local line = api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1] or ""
+    local pre, state = line:match("^(%s*[-*+] )%[([ xX]?)%]")
+    if not pre then pre, state = line:match("^(%s*%d+[.)] )%[([ xX]?)%]") end
+    return pre, state
+end
+local function toggle_checkbox(buf, lnum, pre, state)
+    api.nvim_buf_set_text(buf, lnum - 1, #pre, lnum - 1, #pre + #state + 2, { state:lower() == "x" and "[ ]" or "[x]" })
+end
+local function click_checkbox()
+    local m = vim.fn.getmousepos()
+    if m.winid ~= api.nvim_get_current_win() or m.line == 0 then return end
+    local pre, state = checkbox_at(m.line)
+    if not pre or m.screenrow ~= vim.fn.screenpos(m.winid, m.line, 1).row then return end
+    local col, indent = m.wincol - 1, #pre:match("^%s*")
+    if col < indent or col > #pre + 2 then return end -- outside the box
+    local buf = api.nvim_get_current_buf()
+    vim.schedule(function() toggle_checkbox(buf, m.line, pre, state) end) -- expr mappings can't edit text
+    return true
+end
+local function enter_checkbox()
+    local lnum = api.nvim_win_get_cursor(0)[1]
+    local pre, state = checkbox_at(lnum)
+    if pre then toggle_checkbox(0, lnum, pre, state) else vim.cmd("normal! \r") end
+end
 local function md_float(path)
     if md.win and api.nvim_win_is_valid(md.win) then
         if api.nvim_get_current_win() == md.win then
-            api.nvim_set_current_win(md.prev)
+            api.nvim_win_close(md.win, true) -- edits are already mirrored to the real buffer
         else
-            md.prev = api.nvim_get_current_win()
             api.nvim_set_current_win(md.win)
         end
         return
@@ -67,21 +198,53 @@ local function md_float(path)
     mirror(buf, src)
 
     local line = api.nvim_win_get_buf(md.prev) == src and api.nvim_win_get_cursor(md.prev)[1] or 1
-    local w, h = math.floor(vim.o.columns * 0.6), math.floor(vim.o.lines * 0.7)
-    md.win = api.nvim_open_win(buf, true, {
-        relative = "editor", width = w, height = h,
-        row = math.floor((vim.o.lines - h) / 2), col = math.floor((vim.o.columns - w) / 2),
-        border = "rounded", title = " " .. vim.fn.fnamemodify(path, ":t") .. " ", title_pos = "center",
+    -- empty fullscreen backdrop, text window inset on top of it = padding
+    local bg_buf = api.nvim_create_buf(false, true)
+    vim.bo[bg_buf].bufhidden = "wipe"
+    local bg = api.nvim_open_win(bg_buf, false, {
+        relative = "editor", row = 0, col = 0, border = "none", style = "minimal",
+        focusable = false, zindex = 49,
+        width = 9999, height = 9999, -- nvim clamps to the screen, also on resize
+    })
+    local function inset()
+        return {
+            relative = "editor", row = MD_PAD_Y, col = MD_PAD_X, border = "none",
+            width = math.max(1, vim.o.columns - 2 * MD_PAD_X),
+            height = math.max(1, vim.o.lines - vim.o.cmdheight - 2 * MD_PAD_Y),
+        }
+    end
+    md.win = api.nvim_open_win(buf, true, inset())
+    local win = md.win
+    local resize = api.nvim_create_autocmd("VimResized", {
+        callback = function()
+            if api.nvim_win_is_valid(win) then api.nvim_win_set_config(win, inset()) end
+        end,
+    })
+    api.nvim_create_autocmd("BufWipeout", {
+        buffer = buf,
+        callback = vim.schedule_wrap(function()
+            pcall(api.nvim_del_autocmd, resize)
+            pcall(api.nvim_win_close, bg, true)
+        end),
     })
     vim.wo[md.win].wrap = true
     vim.wo[md.win].linebreak = true
     vim.wo[md.win].number = false
     vim.wo[md.win].relativenumber = false
+    vim.wo[md.win].signcolumn = "no"
+    vim.wo[md.win].fillchars = "eob: "
     vim.wo[md.win].colorcolumn = ""
     api.nvim_win_set_cursor(md.win, { line, 0 })
+    big_headings(buf, md.win)
+    vim.keymap.set("n", "<CR>", enter_checkbox, { buffer = buf, desc = "Toggle checkbox on this line" })
+    -- multi-clicks too, so fast clicking a box toggles instead of selecting
+    for _, key in ipairs({ "<LeftMouse>", "<2-LeftMouse>", "<3-LeftMouse>", "<4-LeftMouse>" }) do
+        vim.keymap.set("n", key, function() return click_checkbox() and "" or key end,
+            { buffer = buf, expr = true, desc = "Toggle clicked checkbox" })
+    end
 end
 api.nvim_create_user_command("MdFloat", function(o) md_float(o.args) end, { nargs = "?", complete = "file" })
-vim.keymap.set("n", "<leader>mf", md_float, { desc = "Markdown float (open / jump)" })
+vim.keymap.set("n", "<leader>mf", md_float, { desc = "Markdown preview (toggle)" })
 
 -- reference arrows: real curved lines drawn OVER the code from the symbol under the cursor
 -- to every visible reference. svg -> png (magick) -> kitty graphics protocol (ghostty/kitty).
@@ -89,11 +252,6 @@ vim.keymap.set("n", "<leader>mf", md_float, { desc = "Markdown float (open / jum
 -- ponytail: cleared on any cursor move/scroll; assumes tmux status bar at the bottom.
 local IMG_ID, CW, CH = 4242, 10, 22 -- fake cell px size; terminal scales image to the grid
 local gen = 0
-
-local function tty(seq)
-    if vim.env.TMUX then seq = "\027Ptmux;" .. seq:gsub("\027", "\027\027") .. "\027\\" end
-    api.nvim_ui_send(seq)
-end
 
 local function clear_arrows()
     gen = gen + 1
