@@ -61,7 +61,7 @@ return {
                 },
             })
 
-            ColorMyPencils("tokyonight")
+            ColorMyPencils("kanagawa")
         end
     },
     {
